@@ -1,0 +1,111 @@
+# Monthly rebuild of the Debian-based ARMv5 image (manual_build/Dockerfile.debian).
+# Pushes `latest` and the version that was actually installed, e.g. `5.3.0`.
+#
+# Needs one repository secret:
+#   DOCKER_HUB_ACCESS_TOKEN - Docker Hub access token with Read & Write permission
+name: Debian ARMv5 image
+
+on:
+  schedule:
+    - cron: '17 3 1 * *'
+  workflow_dispatch:  # allow trigger it manually
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+
+env:
+  IMAGE: garrisond/qbittorrent-nox
+  PLATFORM: linux/arm/v5
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: manual_build
+          file: manual_build/Dockerfile.debian
+          load: true
+          platforms: ${{ env.PLATFORM }}
+          provenance: false
+          pull: true
+          tags: qbittorrent-nox:test
+
+      - name: Test run
+        run: |
+          docker run --rm \
+            --entrypoint /usr/bin/qbittorrent-nox \
+            --platform "$PLATFORM" \
+            qbittorrent-nox:test \
+            --version
+
+      - name: Read the installed version
+        id: version
+        run: |
+          package=$(docker run --rm \
+            --entrypoint dpkg-query \
+            --platform "$PLATFORM" \
+            qbittorrent-nox:test \
+            --show --showformat='${Version}' qbittorrent-nox)
+          version=${package%%-*}
+          if ! [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+            echo "::error::Unexpected package version: $package"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Installed package: $package" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: garrisond
+          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+
+      # reuses the layers built and tested above
+      - name: Push image
+        uses: docker/build-push-action@v7
+        with:
+          context: manual_build
+          file: manual_build/Dockerfile.debian
+          platforms: ${{ env.PLATFORM }}
+          provenance: mode=min
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+
+  # GitHub turns off scheduled workflows in public repositories after 60 days
+  # without activity; enabling this one again on every run is meant to prevent that.
+  keepalive:
+    name: Keep the schedule enabled
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+
+    steps:
+      - name: Enable workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/debian-armv5.yaml/enable"
